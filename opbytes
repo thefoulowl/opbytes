@@ -27,13 +27,13 @@ def run(args, source=None):
 def check(source):
     """Reject command-line input that is not plain instructions separated by ';'."""
     pieces = [re.sub(r"^\s*(?:[\w.$]+:\s*)+", "", piece).strip() for piece in source.split(";")]
-    if (any(c in source for c in '\r\n#"\\=') or "/*" in source or not any(pieces)
+    if (any(c in source for c in '\r\n"\\=') or "/*" in source or not any(pieces)
             or not all(re.match(r"^(?:\{[a-zA-Z0-9]+\}\s*)*[a-zA-Z]", p) for p in pieces if p)):
         raise ValueError("Enter Intel-syntax instructions separated by ';'. "
                          "Use -f for a file with comments or directives.")
 
 
-def build(source, bits):
+def build(source, bits, listing=True):
     """Assemble source. Return the .text bytes and objdump's disassembly of them."""
     with tempfile.TemporaryDirectory() as folder:
         obj = Path(folder) / "code.o"
@@ -44,8 +44,8 @@ def build(source, bits):
             raise ValueError("The address needs a linker. Use a label in the same code "
                              "or a known displacement, e.g. jmp .+7.")
         run(["objcopy", "-O", "binary", "-j", ".text", obj, raw])
-        listing = run(["objdump", "-d", "-z", "-j", ".text", "--insn-width=15",
-                       "-M", "intel,i8086" if bits == 16 else "intel", obj])
+        listing = listing and run(["objdump", "-d", "-z", "-j", ".text", "--insn-width=15",
+                                   "-M", "intel,i8086" if bits == 16 else "intel", obj])
         data = raw.read_bytes()
     if not data:
         raise ValueError("Nothing to assemble.")
@@ -53,7 +53,7 @@ def build(source, bits):
 
 
 def assemble(instructions, bits):
-    return build("\n".join(instructions), bits)[0]
+    return build("\n".join(instructions), bits, listing=False)[0]
 
 
 def disassembly(listing):
@@ -70,15 +70,115 @@ def disassembly(listing):
     return rows
 
 
+def split_code(line, separators):
+    """Split line at the first separator outside quotes: (code, rest). rest keeps the separator."""
+    quote = None
+    for i, c in enumerate(line):
+        if quote:
+            if c == quote and line[i - 1] != "\\":
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif any(line.startswith(sep, i) for sep in separators):
+            return line[:i], line[i:]
+    return line, ""
+
+
+NASM_LINE = re.compile(r"\s*(?:(?:section|segment|global|extern|bits|default|align)\b.*"
+                       r"|\[\s*(?:bits|section|default)\b.*\])\s*", re.I)
+NASM_DATA = re.compile(r"(\s*)(?:([A-Za-z_.$][\w.$]*):?\s+)?d([bwdq])\s+(.+)", re.I)
+PYTHON_STRING = re.compile(r"('{3}|\"{3})(.*?)\1", re.S)
+
+
+def nasm_data(match):
+    """Turn a NASM db/dw/dd/dq line into GAS directives."""
+    indent, label, size, items = match.groups()
+    out = [f"{indent}{label}:"] if label else []
+    directive = {"b": ".byte", "w": ".word", "d": ".long", "q": ".quad"}[size.lower()]
+    for item in re.findall(r"\"[^\"]*\"|'[^']*'|[^,]+", items):
+        item = item.strip()
+        if not item:
+            continue
+        if item[0] in "\"'":
+            text = item[1:-1].replace("\\", "\\\\").replace('"', '\\"')
+            out.append(f'{indent}.ascii "{text}"')
+        else:
+            out.append(f"{indent}{directive} {item}")
+    return "\n".join(out)
+
+
+def looks_like_code(text, bits):
+    text = text.split("#")[0].strip()
+    if not re.match(r"[A-Za-z]{2,}\b", text):
+        return False
+    try:
+        assemble([text], bits)
+        return True
+    except ValueError:
+        return False
+
+
+def normalize(source, block, bits=64):
+    """Accept code pasted from elsewhere: the inside of a Python triple-quoted string, NASM
+    headers and db lines, size keywords without 'ptr', and (in multi-line input) ';' and '//'
+    comments. In one-line input ';' separates instructions."""
+    quoted = PYTHON_STRING.search(source)
+    if quoted:
+        source, block = quoted.group(2), True
+    lines = []
+    for line in source.splitlines() if block else [source]:
+        code, comment = split_code(line, (";", "//", "#") if block else ("//", "#"))
+        if comment.startswith(";") and code.strip() and looks_like_code(comment[1:], bits):
+            print(f"note: '{comment.strip()}' is read as a comment. In multi-line input put one "
+                  "instruction per line, or use # for comments.", file=sys.stderr)
+        if comment.startswith(";"):
+            comment = "#" + comment[1:]
+        elif comment.startswith("//"):
+            comment = "#" + comment[2:]
+        if NASM_LINE.fullmatch(code):
+            continue
+        code = re.sub(r"\b(byte|word|dword|qword|tword|oword|xmmword|ymmword|zmmword)\s+(?=\[)",
+                      r"\1 ptr ", code, flags=re.I)
+        code = re.sub(r"\[\s*rel\s+", "[rip+", code, flags=re.I)
+        code = re.sub(r"^(\s*push)\s+(?:byte|dword|qword)\s+(?=[-\w])", r"\1 ", code, flags=re.I)
+        data = NASM_DATA.fullmatch(code)
+        if data and (data.group(2) or "").lower() not in REGISTERS:
+            code = nasm_data(data)
+        lines.append(code + comment)
+    return "\n".join(lines)
+
+
+def layout(source):
+    """Split source into a template and its instructions, so instructions can be replaced while
+    labels, directives and comments stay. Markers in the template are \\0n\\0."""
+    template, parts = [], []
+    for line in source.splitlines():
+        code, comment = split_code(line, ("#",))
+        pieces = []
+        while True:
+            piece, rest = split_code(code, (";",))
+            head = re.match(r"\s*(?:[\w.$]+:\s*)*", piece).group(0)
+            body = piece[len(head):].strip()
+            if body and not body.startswith("."):
+                pieces.append(f"{head}\0{len(parts)}\0{piece[len(piece.rstrip()):]}")
+                parts.append(body)
+            else:
+                pieces.append(piece)
+            if not rest:
+                break
+            code = rest[1:]
+        template.append(";".join(pieces) + comment)
+    return "\n".join(template), parts
+
+
+def fill(template, forms):
+    """Put each instruction's chosen lines back into the template."""
+    return re.sub("\0(\\d+)\0", lambda m: "; ".join(forms[int(m.group(1))]), template)
+
+
 def statements(source):
     """The instructions in source, without comments, labels or directives."""
-    out = []
-    for line in source.splitlines():
-        for piece in line.split("#", 1)[0].split(";"):
-            piece = re.sub(r"^\s*(?:[\w.$]+:\s*)+", "", piece).strip()
-            if piece and not piece.startswith("."):
-                out.append(piece)
-    return out
+    return layout(source)[1]
 
 
 def describe(data, bits):
@@ -125,7 +225,7 @@ def fmt(value):
     return str(value) if -256 < value < 256 else hex(value)
 
 
-def loads(index, value, bits, bad):
+def loads(index, value, bits, bad, distinct=False):
     """Ways to leave the whole register holding value. Each is (instructions, effects, note)."""
     full = 64 if bits == 64 else 32
     wide, r32 = reg(index, full), reg(index, 32)
@@ -156,28 +256,94 @@ def loads(index, value, bits, bad):
     # Build the constant from an immediate without bad bytes (only with --bad).
     size = 32 if value < 1 << 32 else 64
     target, mask, raw = reg(index, size), (1 << size) - 1, value.to_bytes(size // 8, "little")
-    if value and any(b in bad for b in raw):
+    if value and (any(b in bad for b in raw) or distinct and len(set(raw)) < len(raw)):
         inverted = value ^ mask
         if not any(b in bad for b in inverted.to_bytes(size // 8, "little")):
             out.append(([f"mov {target}, {fmt(inverted)}", f"not {target}"], {"clean"}, ""))
         elif size == 32:
-            keys = [next((k for k in range(255, 0, -1) if k not in bad and b ^ k not in bad), None)
-                    for b in raw]
-            if None not in keys:
-                key = int.from_bytes(bytes(keys), "little")
+            key = xor_key(raw, bad, distinct)
+            if key is not None:
                 out.append(([f"mov {target}, {fmt(value ^ key)}", f"xor {target}, {fmt(key)}"],
                             {"flags", "clean"}, ""))
         lead = len(raw) - len(raw.rstrip(b"\0"))
-        fill = next((f for f in range(255, 0, -1) if f not in bad), None)
-        if lead and fill:
+        spare = [f for f in range(255, 0, -1) if f not in bad and not (distinct and f in raw)]
+        if lead and len(spare) >= lead:
             shift = 8 * lead
-            low = int.from_bytes(bytes([fill]) * lead, "little")
+            low = int.from_bytes(bytes(spare[:lead] if distinct else spare[:1] * lead), "little")
             out.append(([f"mov {target}, {fmt((value << shift | low) & mask)}",
                          f"shr {target}, {shift}"], {"flags", "clean"}, ""))
+    if bad or distinct:
+        out += rebuilt(index, value, bits, bad, distinct)
     return out
 
 
-def candidates(instruction, bits, bad=NONE):
+def xor_key(raw, bad, distinct):
+    """A key so that raw ^ key and key are both free of bad bytes (and, with distinct, of repeats)."""
+    keys, taken = [], set(bad) | (set(raw) if distinct else set())
+    for b in raw:
+        k = next((k for k in range(255, 0, -1) if k not in taken and b ^ k not in taken
+                  and (not distinct or k != b ^ k)), None)
+        if k is None:
+            return None
+        keys.append(k)
+        if distinct:
+            taken |= {k, b ^ k}
+    return int.from_bytes(bytes(keys), "little")
+
+
+def stacked(index, value, bad, distinct):
+    """Build a 64-bit constant on the stack with no REX prefix: push the low half, store the
+    high half, fix either half in memory (not / xor) when it holds bad bytes, then pop."""
+    target, halves = reg(index, 64), (value & 0xFFFFFFFF, value >> 32)
+    options = []
+    for offset, half in zip(("", "+4"), halves):
+        raw = half.to_bytes(4, "little")
+        choices = [(half, None, set()), (half ^ 0xFFFFFFFF, f"not dword ptr [rsp{offset}]", set())]
+        key = xor_key(raw, bad, distinct)
+        if key is not None:
+            choices.append((half ^ key, f"xor dword ptr [rsp{offset}], {fmt(key)}", {"flags"}))
+        options.append([c for c in choices if not any(b in bad for b in c[0].to_bytes(4, "little"))])
+    out = []
+    for low, low_fix, low_effects in options[0]:
+        for high, high_fix, high_effects in options[1]:
+            stored = (high << 32 | low).to_bytes(8, "little")
+            if distinct and len(set(stored)) < len(stored):
+                continue
+            lines = [f"push {fmt(low - (1 << 32) if low >> 31 else low)}",
+                     f"mov dword ptr [rsp+4], {fmt(high)}"]
+            lines += [fix for fix in (low_fix, high_fix) if fix] + [f"pop {target}"]
+            out.append((lines, low_effects | high_effects | {"clean", "stack"}, ""))
+    return out
+
+
+def rebuilt(index, value, bits, bad, distinct):
+    """Load value as a transformed constant (neg, not, and with --unique rol). 64-bit constants
+    also get a stack form with no REX prefix: push the low half, store the high half, pop."""
+    size = 64 if value >= 1 << 32 else 32
+    target, mask = reg(index, size), (1 << size) - 1
+    forms = [(value, None, set()), (-value & mask, f"neg {target}", {"flags"}),
+             (value ^ mask, f"not {target}", set())]
+    if distinct:
+        forms += [(((value >> k) | (value << (size - k))) & mask, f"rol {target}, {k}", {"flags"})
+                  for k in range(1, 8)]
+    out = []
+    for stored, fix, effects in forms:
+        raw = stored.to_bytes(size // 8, "little")
+        if any(b in bad for b in raw) or distinct and len(set(raw)) < len(raw):
+            continue
+        if fix:
+            out.append(([f"mov {target}, {fmt(stored)}", fix], effects | {"clean"}, ""))
+        if fix and size == 64 and bits == 64:
+            low, high = stored & 0xFFFFFFFF, stored >> 32
+            out.append(([f"push {fmt(low - (1 << 32) if low >> 31 else low)}",
+                         f"mov dword ptr [rsp+4], {fmt(high)}", f"pop {target}", fix],
+                        effects | {"clean", "stack"}, ""))
+    if size == 64 and bits == 64:
+        out += stacked(index, value, bad, distinct)
+    return out
+
+
+def candidates(instruction, bits, bad=NONE, distinct=False):
     """Instruction sequences with the same effect on the destination register."""
     match = re.fullmatch(r"\s*([a-zA-Z]+)\s+([^,]+?)\s*,\s*(.+?)\s*", instruction)
     if bits == 16 or not match:
@@ -193,11 +359,11 @@ def candidates(instruction, bits, bad=NONE):
     if size >= 32:
         mask = (1 << size) - 1
         if op in ("mov", "movabs") and value is not None:
-            return loads(index, value & mask, bits, bad)
+            return loads(index, value & mask, bits, bad, distinct)
         if op in ("xor", "sub") and source == target or op == "and" and value == 0:
-            return loads(index, 0, bits, bad)
+            return loads(index, 0, bits, bad, distinct)
         if op == "or" and value == -1:
-            return loads(index, mask, bits, bad)
+            return loads(index, mask, bits, bad, distinct)
 
     out = []
     if op == "mov" and source and source[1] == size == full:
@@ -224,12 +390,19 @@ def names(values, sep=" "):
     return sep.join(f"{b:02X}" for b in sorted(values))
 
 
-def alternatives(instruction, bits, bad=NONE):
+def encodings(instruction):
+    """The same instruction with the other opcode direction, where one exists."""
+    if instruction.lstrip().startswith("{"):
+        return []
+    return [([f"{{{hint}}} {instruction.strip()}"], {"same"}, "same instruction") for hint in ("load", "store")]
+
+
+def alternatives(instruction, bits, bad=NONE, distinct=False):
     """Assemble each candidate. Return rows of (instructions, bytes, notes), original first."""
     op = instruction.split()[0].lower()
     original_flags = op not in NO_FLAGS
     rows, seen = [], set()
-    for lines, effects, note in [([instruction.strip()], {"original"} | ({"flags"} if original_flags else set()), "")] + candidates(instruction, bits, bad):
+    for lines, effects, note in [([instruction.strip()], {"original"} | ({"flags"} if original_flags else set()), "")] + (encodings(instruction) if distinct else []) + candidates(instruction, bits, bad, distinct):
         try:
             data = assemble(lines, bits)
         except ValueError:
@@ -239,6 +412,8 @@ def alternatives(instruction, bits, bad=NONE):
         if data in seen or "clean" in effects and found(data, bad):
             continue
         seen.add(data)
+        if "same" in effects and original_flags:
+            effects = effects | {"flags"}
         notes = []
         if "original" in effects:
             notes.append("original")
@@ -361,8 +536,183 @@ def avoid(instruction, data, bits, bad):
               + (f"  ({', '.join(notes)})" if notes else ""))
 
 
-def show(source, bits, optimizing=False, bad=None):
+FLAG_READERS = re.compile(r"j(?!mp$|[er]?cxz$)[a-z]+|set[a-z]+|cmov[a-z]+|adc|sbb|pushf[dqw]?|lahf|rc[lr]|into")
+FLAG_WRITERS = {"add", "sub", "xor", "and", "or", "cmp", "test", "neg"}
+FLAG_NOTES = {"changes flags", "flags not set", "CF unchanged", "CF differs", "AF differs"}
+
+
+def mnemonic(statement):
+    return re.sub(r"^(?:\{\w+\}\s*)*(?:(?:rep\w*|lock)\s+)*", "", statement).split()[0].lower()
+
+
+def flags_read_later(parts, i):
+    """Whether an instruction after parts[i] may read the flags parts[i] leaves behind."""
+    for statement in parts[i + 1:]:
+        op = mnemonic(statement)
+        if FLAG_READERS.fullmatch(op):
+            return True
+        if op in FLAG_WRITERS:
+            return False
+    return False
+
+
+def repeats(data):
+    """Byte values that appear more than once, with their counts."""
+    counts = {}
+    for b in data:
+        counts[b] = counts.get(b, 0) + 1
+    return {b: n for b, n in sorted(counts.items()) if n > 1}
+
+
+def rewrite(source, bits, bad, unique, limit):
+    """Choose a form for every instruction so the code avoids bad bytes and, as asked, repeats
+    no byte (--unique) and fits in limit bytes (--size-limit). Returns (parts, forms, chosen)."""
+    template, parts = layout(source)
+    options = []
+    for i, part in enumerate(parts):
+        rows = alternatives(part, bits, bad, distinct=unique)
+        if not rows:  # refers to a label or symbol elsewhere: keep it as written
+            options.append(None)
+            continue
+        live = flags_read_later(parts, i)
+        rows = [row for row in rows
+                if "original" in row[2] or not (live and FLAG_NOTES & set(row[2]))]
+        clean = [row for row in rows if not found(row[1], bad)]
+        options.append(clean or rows[:1])
+
+    known = [rows for rows in options if rows]
+    fixed = len(build(source, bits, False)[0]) - sum(len(rows[0][1]) for rows in known)
+    shortest = [min(len(row[1]) for row in rows) if rows else 0 for rows in options]
+
+    def size(chosen):
+        return fixed + sum(len(row[1]) for row in chosen if row)
+
+    # Start from each instruction as written (or its shortest clean form when it has bad bytes).
+    chosen = []
+    for rows in options:
+        if not rows:
+            chosen.append(None)
+        elif not found(rows[0][1], bad) and "original" in rows[0][2]:
+            chosen.append(rows[0])
+        else:
+            chosen.append(min(rows, key=lambda row: len(row[1])))
+    # Swap in the biggest savings until the code fits.
+    while limit and size(chosen) > limit:
+        savings = [(len(row[1]) - shortest[i], i) for i, row in enumerate(chosen) if row]
+        gain, i = max(savings, default=(0, 0))
+        if gain <= 0:
+            break
+        chosen[i] = min(options[i], key=lambda row: len(row[1]))
+
+    if unique:
+        better = unique_search(options, fixed, limit, shortest, bad, parts, bits)
+        if better:
+            chosen = better
+    forms = [list(row[0]) if row else [part] for part, row in zip(parts, chosen)]
+    return template, parts, forms, chosen
+
+
+def unique_search(options, fixed, limit, shortest, bad, parts, bits):
+    """Depth-first search for forms whose bytes are all different. Falls back to the choice with
+    the fewest repeated bytes when no such choice is found."""
+    budget = [20000, 300]
+    extra = {}
+    remaining = [sum(shortest[i:]) for i in range(len(options) + 1)]
+
+    def fits(data, used):
+        return len(set(data)) == len(data) and not used & set(data)
+
+    def forms_for(i, used):
+        rows = sorted(options[i], key=lambda row: ("original" not in row[2], len(row[1])))
+        if budget[1] > 0:
+            key = (i, frozenset(used))
+            if key not in extra:
+                budget[1] -= 1
+                live = flags_read_later(parts, i)
+                more = alternatives(parts[i], bits, bad | used, distinct=True)[1:]
+                extra[key] = [row for row in more if not (live and FLAG_NOTES & set(row[2]))
+                              and not found(row[1], bad)]
+            rows += [row for row in extra[key] if row not in rows]
+        return rows
+
+    def search(i, used, total):
+        if i == len(options):
+            return []
+        budget[0] -= 1
+        if budget[0] < 0:
+            return None
+        if not options[i]:
+            return None if search(i + 1, used, total) is None else [None] + search(i + 1, used, total)
+        for row in forms_for(i, used):
+            if not fits(row[1], used):
+                continue
+            if limit and fixed + total + len(row[1]) + remaining[i + 1] > limit:
+                continue
+            rest = search(i + 1, used | set(row[1]), total + len(row[1]))
+            if rest is not None:
+                return [row] + rest
+        return None
+
+    found_all = search(0, frozenset(), 0)
+    if found_all is not None:
+        return found_all
+    # Fewest repeats: pick forms one by one, preferring those that add the fewest repeats.
+    chosen, used, total = [], {}, 0
+    for i, rows in enumerate(options):
+        if not rows:
+            chosen.append(None)
+            continue
+        def cost(row):
+            data = row[1]
+            clash = sum(used.get(b, 0) for b in data) + sum(n - 1 for n in repeats(data).values())
+            over = limit and fixed + total + len(data) + remaining[i + 1] > limit
+            return (over, clash, len(data))
+        row = min(forms_for(i, frozenset(used)), key=cost)
+        chosen.append(row)
+        total += len(row[1])
+        for b in row[1]:
+            used[b] = used.get(b, 0) + 1
+    return chosen
+
+
+def show_rewrite(source, bits, bad, unique, limit):
+    template, parts, forms, chosen = rewrite(source, bits, bad, unique, limit)
+    asked = ", ".join(([f"without {names(bad)}"] if bad else []) + (["unique bytes"] if unique else [])
+                      + ([f"at most {limit} bytes"] if limit else []))
+    before = build(source, bits, False)[0]
+    print()
+    changed = [(part, row) for part, row in zip(parts, chosen) if row and "original" not in row[2]]
+    if changed:
+        data, listing = build(fill(template, forms), bits)
+        print(f"Rewritten ({asked}):")
+        program(data, disassembly(listing), bad)
+        print("Changed:")
+        for part, (lines, code, notes) in changed:
+            notes = [n for n in notes if not n.startswith("has ")]
+            print(f"  yours: {part}  ->  {assemble([part], bits).hex(' ').upper()}")
+            print(f"    now: {'; '.join(lines)}  ->  {code.hex(' ').upper()}"
+                  + (f"  {', '.join(notes)}" if notes else ""))
+    else:
+        data = before
+        needed = (unique and repeats(data)) or (limit and len(data) > limit) or found(data, bad)
+        print(f"Rewrite ({asked}): " + ("no form that helps is known for these instructions."
+                                         if needed else "no change needed."))
+    result = [f"{len(data)} bytes" + (f" (was {len(before)})" if len(data) != len(before) else "")]
+    if limit:
+        result.append(f"within the limit of {limit}" if len(data) <= limit
+                      else f"over the limit of {limit}; this is the shortest found")
+    if unique:
+        twice = repeats(data)
+        result.append("every byte unique" if not twice else "still repeated: " + ", ".join(
+            f"{b:02X} x{n}" for b, n in twice.items()))
+    if bad and found(data, bad):
+        result.append(f"still has {names(found(data, bad))}")
+    print("Result: " + "; ".join(result) + ".")
+
+
+def show(source, bits, optimizing=False, bad=None, unique=False, limit=None):
     bad = frozenset(bad or ())
+    rewriting = unique or limit
     data, listing = build(source, bits)
     rows = disassembly(listing)
     if sum(row[0] is not None for row in rows) == 1 and len(statements(source)) == 1:
@@ -371,12 +721,14 @@ def show(source, bits, optimizing=False, bad=None):
         describe(data, bits)
         if optimizing:
             optimize(statement, bits, bad)
-        elif bad:
+        elif bad and not rewriting:
             avoid(statement, data, bits, bad)
     else:
         program(data, rows, bad)
-        if optimizing or bad:
+        if optimizing or bad and not rewriting:
             suggest(source, bits, bad, optimizing)
+    if rewriting:
+        show_rewrite(source, bits, bad, unique, limit)
 
 
 def table():
@@ -387,15 +739,50 @@ def table():
         print(f"{reg:<8}" + "".join(f"  31 {0xc0 + src * 8 + dst:02X} " for src in range(8)))
 
 
+BYTE_NAMES = {"null": 0x00, "nl": 0x0A, "newline": 0x0A, "cr": 0x0D, "tab": 0x09, "space": 0x20}
+
+
 def byteset(text):
-    tokens = [t for t in re.split(r"[\s,]+", text.replace("\\x", " ")) if t]
-    try:
-        values = frozenset(int(t, 16) for t in tokens)
-    except ValueError:
-        values = None
-    if not values or max(values) > 255:
+    """Parse bytes to avoid: hex (00, 0x0a, \x48), a single character (H), or a name (newline)."""
+    values = set()
+    for token in (t for t in re.split(r"[\s,]+", text.replace("\\x", " 0x")) if t):
+        if token.lower() in BYTE_NAMES:
+            values.add(BYTE_NAMES[token.lower()])
+        elif re.fullmatch(r"(?:0x)?[0-9a-fA-F]{2}", token):
+            values.add(int(token[-2:], 16))
+        elif len(token) == 1:
+            values.add(ord(token))
+        else:
+            raise argparse.ArgumentTypeError(
+                f"{token!r}: give hex bytes (00,0a,48), single characters (H) or names (newline, space)")
+    if not values:
         raise argparse.ArgumentTypeError("give hex bytes such as 00,0a,48")
-    return values
+    return frozenset(values)
+
+
+def size_limit(text):
+    try:
+        value = int(text, 0)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError("give a size in bytes, e.g. 20")
+    return value
+
+
+def read_entry(prompt):
+    """Read one entry at the prompt. A paste of several lines comes back as one block: either as
+    one string with newlines (bracketed paste), or as lines that were already waiting."""
+    lines = [input(prompt)]
+    if "\n" in lines[0]:
+        return lines[0], True
+    import select
+    while select.select([sys.stdin], [], [], 0.05)[0]:
+        try:
+            lines.append(input(""))
+        except EOFError:
+            break
+    return "\n".join(lines), len(lines) > 1
 
 
 def main():
@@ -404,44 +791,51 @@ def main():
     parser.add_argument("-o", "--optimize", action="store_true",
                         help="also list equivalent instruction sequences and compare their sizes")
     parser.add_argument("--bad", metavar="BYTES", type=byteset,
-                        help="bytes to avoid, e.g. 00,0a,48: flag them and list forms without them")
+                        help="bytes to avoid, e.g. 00,0a,H: flag them and list forms without them")
+    parser.add_argument("--unique", action="store_true",
+                        help="rewrite the code so that as few bytes as possible repeat, ideally none")
+    parser.add_argument("-sl", "--size-limit", metavar="N", type=size_limit,
+                        help="rewrite the code to fit in N bytes or fewer, if possible")
     parser.add_argument("-f", "--file", metavar="FILE",
                         help="assemble a whole file ('-' for stdin); labels, comments and directives allowed")
     parser.add_argument("instruction", nargs="*",
                         help="quoted Intel-syntax instructions separated by ';', or 'table'")
     args = parser.parse_args()
 
-    def lookup(line):
-        line = line.strip()
-        if line.lower() == "table":
+    def lookup(text, block=False):
+        if not block and text.strip().lower() == "table":
             table()
-        else:
-            check(line)
-            show(line, args.bits, args.optimize, args.bad)
+            return
+        source = normalize(text, block, args.bits)
+        if not block and "\n" not in source:
+            source = source.strip()
+            check(source)
+        show(source, args.bits, args.optimize, args.bad, args.unique, args.size_limit)
 
     try:
         if args.file:
-            source = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
-            show(source, args.bits, args.optimize, args.bad)
+            lookup(sys.stdin.read() if args.file == "-" else Path(args.file).read_text(), True)
         elif args.instruction:
             lookup(" ".join(args.instruction))
         else:
-            if sys.stdin.isatty():
+            tty = sys.stdin.isatty()
+            if tty:
                 try:
                     import readline  # noqa: F401  (line editing and history)
                 except ImportError:
                     pass
-                print(f"x86-{args.bits} Intel syntax. Enter instructions (separate several with ;), table, or quit.")
+                print(f"x86-{args.bits} Intel syntax. Enter instructions (separate several with ;) "
+                      "or paste code, table, or quit.")
             while True:
                 try:
-                    line = input("asm> " if sys.stdin.isatty() else "")
+                    text, block = read_entry("asm> ") if tty else (input(""), False)
                 except EOFError:
                     break
-                if line.strip().lower() in ("quit", "exit"):
+                if text.strip().lower() in ("quit", "exit"):
                     break
-                if line.strip():
+                if text.strip():
                     try:
-                        lookup(line)
+                        lookup(text, block)
                     except ValueError as error:
                         print(error, file=sys.stderr)
     except (ValueError, OSError) as error:
